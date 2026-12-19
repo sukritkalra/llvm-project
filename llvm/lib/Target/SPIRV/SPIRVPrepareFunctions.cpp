@@ -104,20 +104,6 @@ static std::string lowerLLVMIntrinsicName(IntrinsicInst *II) {
   return FuncName;
 }
 
-static Function *getOrCreateFunction(Module *M, Type *RetTy,
-                                     ArrayRef<Type *> ArgTypes,
-                                     StringRef Name) {
-  FunctionType *FT = FunctionType::get(RetTy, ArgTypes, false);
-  Function *F = M->getFunction(Name);
-  if (F && F->getFunctionType() == FT)
-    return F;
-  Function *NewF = Function::Create(FT, GlobalValue::ExternalLinkage, Name, M);
-  if (F)
-    NewF->setDSOLocal(F->isDSOLocal());
-  NewF->setCallingConv(CallingConv::SPIR_FUNC);
-  return NewF;
-}
-
 // Rewrites a memset with constant value and length as a copy from a constant
 // global array.
 static bool lowerConstantMemSet(MemSetInst *MSI, const SPIRVSubtarget &STI) {
@@ -350,65 +336,48 @@ static void lowerPtrAnnotation(IntrinsicInst *II) {
   II->replaceAllUsesWith(II->getOperand(0));
 }
 
-static void lowerFunnelShifts(IntrinsicInst *FSHIntrinsic) {
-  // Get a separate function - otherwise, we'd have to rework the CFG of the
-  // current one. Then simply replace the intrinsic uses with a call to the new
-  // function.
-  // Generate LLVM IR for  i* @spirv.llvm_fsh?_i* (i* %a, i* %b, i* %c)
-  Module *M = FSHIntrinsic->getModule();
-  FunctionType *FSHFuncTy = FSHIntrinsic->getFunctionType();
-  Type *FSHRetTy = FSHFuncTy->getReturnType();
-  const std::string FuncName = lowerLLVMIntrinsicName(FSHIntrinsic);
-  Function *FSHFunc =
-      getOrCreateFunction(M, FSHRetTy, FSHFuncTy->params(), FuncName);
+// Expands funnel shifts of integers whose width SPIR-V cannot represent
+// natively. Such integers are later retyped to a wider one, so the expansion
+// has to happen while the original bit width is still known. Returns false for
+// the remaining widths, which the legalizer lowers.
+static bool
+lowerNarrowFunnelShift(IntrinsicInst *II,
+                       SmallVector<Instruction *> &EraseFromParent) {
+  Type *Ty = II->getType();
+  unsigned BitWidth = Ty->getScalarSizeInBits();
+  if (isPowerOf2_32(BitWidth) && BitWidth >= 8)
+    return false;
 
-  if (!FSHFunc->empty()) {
-    FSHIntrinsic->setCalledFunction(FSHFunc);
-    return;
-  }
-  BasicBlock *RotateBB = BasicBlock::Create(M->getContext(), "rotate", FSHFunc);
-  IRBuilder<> IRB(RotateBB);
-  Type *Ty = FSHFunc->getReturnType();
-  // Build the actual funnel shift rotate logic.
-  // In the comments, "int" is used interchangeably with "vector of int
-  // elements".
-  FixedVectorType *VectorTy = dyn_cast<FixedVectorType>(Ty);
-  Type *IntTy = VectorTy ? VectorTy->getElementType() : Ty;
-  unsigned BitWidth = IntTy->getIntegerBitWidth();
-  ConstantInt *BitWidthConstant = IRB.getInt({BitWidth, BitWidth});
-  Value *BitWidthForInsts =
-      VectorTy
-          ? IRB.CreateVectorSplat(VectorTy->getNumElements(), BitWidthConstant)
-          : BitWidthConstant;
-  Value *RotateModVal =
-      IRB.CreateURem(/*Rotate*/ FSHFunc->getArg(2), BitWidthForInsts);
-  Value *FirstShift = nullptr, *SecShift = nullptr;
-  if (FSHIntrinsic->getIntrinsicID() == Intrinsic::fshr) {
-    // Shift the less significant number right, the "rotate" number of bits
-    // will be 0-filled on the left as a result of this regular shift.
-    FirstShift = IRB.CreateLShr(FSHFunc->getArg(1), RotateModVal);
+  bool IsFSHL = II->getIntrinsicID() == Intrinsic::fshl;
+  Value *X = II->getArgOperand(0);
+  Value *Y = II->getArgOperand(1);
+  IRBuilder<> IRB(II);
+  Value *Res;
+  if (BitWidth == 1) {
+    // The shift amount is always zero modulo the bit width.
+    Res = IsFSHL ? X : Y;
   } else {
-    // Shift the more significant number left, the "rotate" number of bits
-    // will be 0-filled on the right as a result of this regular shift.
-    FirstShift = IRB.CreateShl(FSHFunc->getArg(0), RotateModVal);
+    // fshl: X << (Z % BW) | Y >> 1 >> (BW - 1 - (Z % BW))
+    // fshr: X << 1 << (BW - 1 - (Z % BW)) | Y >> (Z % BW)
+    // The extra shift by one keeps every shift amount below the bit width,
+    // including when Z % BW is zero.
+    Value *ShAmt =
+        IRB.CreateURem(II->getArgOperand(2), ConstantInt::get(Ty, BitWidth));
+    Value *InvShAmt = IRB.CreateSub(ConstantInt::get(Ty, BitWidth - 1), ShAmt);
+    Value *One = ConstantInt::get(Ty, 1);
+    Value *ShX, *ShY;
+    if (IsFSHL) {
+      ShX = IRB.CreateShl(X, ShAmt);
+      ShY = IRB.CreateLShr(IRB.CreateLShr(Y, One), InvShAmt);
+    } else {
+      ShX = IRB.CreateShl(IRB.CreateShl(X, One), InvShAmt);
+      ShY = IRB.CreateLShr(Y, ShAmt);
+    }
+    Res = IRB.CreateOr(ShX, ShY);
   }
-  // We want the "rotate" number of the more significant int's LSBs (MSBs) to
-  // occupy the leftmost (rightmost) "0 space" left by the previous operation.
-  // Therefore, subtract the "rotate" number from the integer bitsize...
-  Value *SubRotateVal = IRB.CreateSub(BitWidthForInsts, RotateModVal);
-  if (FSHIntrinsic->getIntrinsicID() == Intrinsic::fshr) {
-    // ...and left-shift the more significant int by this number, zero-filling
-    // the LSBs.
-    SecShift = IRB.CreateShl(FSHFunc->getArg(0), SubRotateVal);
-  } else {
-    // ...and right-shift the less significant int by this number, zero-filling
-    // the MSBs.
-    SecShift = IRB.CreateLShr(FSHFunc->getArg(1), SubRotateVal);
-  }
-  // A simple binary addition of the shifted ints yields the final result.
-  IRB.CreateRet(IRB.CreateOr(FirstShift, SecShift));
-
-  FSHIntrinsic->setCalledFunction(FSHFunc);
+  II->replaceAllUsesWith(Res);
+  EraseFromParent.push_back(II);
+  return true;
 }
 
 static void lowerConstrainedFPCmpIntrinsic(
@@ -699,8 +668,7 @@ bool SPIRVPrepareFunctionsImpl::substituteIntrinsicCalls(Function *F) {
         break;
       case Intrinsic::fshl:
       case Intrinsic::fshr:
-        lowerFunnelShifts(II);
-        Changed = true;
+        Changed |= lowerNarrowFunnelShift(II, EraseFromParent);
         break;
       case Intrinsic::minimum:
       case Intrinsic::maximum:

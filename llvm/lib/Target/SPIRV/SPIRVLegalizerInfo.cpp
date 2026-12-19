@@ -565,6 +565,12 @@ SPIRVLegalizerInfo::SPIRVLegalizerInfo(const SPIRVSubtarget &ST) {
 
   getActionDefinitionsBuilder({G_SADDO, G_SSUBO}).lower();
 
+  // SPIR-V has no funnel shift instruction. The generic lowering expands these
+  // to shifts whose amounts are always less than the bit width. Widths without
+  // a native SPIR-V integer type are expanded earlier, in
+  // SPIRVPrepareFunctions.
+  getActionDefinitionsBuilder({G_FSHL, G_FSHR}).lower();
+
   // Lowering widens s64 to s128, which needs
   // SPV_ALTERA_arbitrary_precision_integers. Mark s64 unsupported otherwise.
   auto &MulFix = getActionDefinitionsBuilder(
